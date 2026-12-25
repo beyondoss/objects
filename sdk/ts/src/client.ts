@@ -85,10 +85,12 @@ export interface ObjectsResponseEvent {
  * mTLS / custom-CA options. Supply all three fields for mutual TLS, or just
  * `ca` to pin a private CA without presenting a client certificate.
  *
- * - **Node / Bun**: forwarded to an undici `Agent` with `allowH2: true` so you
+ * - **Node**: forwarded to an undici `Agent` with `allowH2: true` so you
  *   still get HTTP/2 multiplexing over the TLS connection.
+ * - **Bun**: forwarded to Bun's `fetch`.
  * - **Deno**: forwarded to `Deno.createHttpClient`.
- * - **Browser / edge runtimes**: silently ignored — the platform owns TLS.
+ * - **Browser / edge runtimes**: cannot be applied (the platform owns TLS), so
+ *   every request fails and nothing is sent.
  */
 export interface TlsOptions {
   /** PEM-encoded CA certificate (or array of certificates) to trust. */
@@ -123,7 +125,8 @@ export interface ObjectsClientOptions {
   /**
    * TLS / mTLS options. When provided, the SDK builds a TLS-aware fetch
    * instead of the plain H2 fetch. See {@link TlsOptions} for per-runtime
-   * behaviour.
+   * behaviour. Settings that cannot be applied are an error, never ignored:
+   * with a custom `fetch` or a non-`https:` URL the client throws on creation.
    */
   tls?: TlsOptions;
 }
@@ -252,14 +255,32 @@ const _h2FetchInit: Promise<void> = (import(_undici) as Promise<any>)
 
 // ── TLS-aware fetch builder ──────────────────────────────────────────────────
 
+/** The certificate settings the caller actually supplied, e.g. `tls.ca`. */
+function tlsSettings(tls: TlsOptions | undefined): string {
+  return (["ca", "cert", "key"] as const)
+    .filter((k) => tls?.[k] != null)
+    .map((k) => `tls.${k}`)
+    .join(", ");
+}
+
+function tlsError(settings: string, why: string): ObjectsError {
+  return new ObjectsError(
+    "invalid_request",
+    `${settings} could not be used: ${why}. Nothing was sent.`,
+    0,
+  );
+}
+
 /**
  * Build a TLS-aware fetch function for the given {@link TlsOptions}.
  * Returns a Promise so the undici import can be awaited once and reused.
  *
  * - Deno: uses `Deno.createHttpClient` (native TLS support).
- * - Node / Bun: creates an undici `Agent` with `allowH2: true` + `connect`
+ * - Bun: passes its `fetch` a `tls` option (its built-in `undici` ignores
+ *   `connect`).
+ * - Node: creates an undici `Agent` with `allowH2: true` + `connect`
  *   options so you get mTLS *and* HTTP/2 multiplexing.
- * - Browser / edge: returns `globalThis.fetch` unchanged (platform owns TLS).
+ * - Browser / edge: rejects, rather than sending without the settings.
  */
 function buildTlsFetchPromise(
   tls: TlsOptions,
@@ -274,6 +295,9 @@ function buildTlsFetchPromise(
   ) {
     const client = g.Deno.createHttpClient({
       caCerts: cas,
+      // Deno 2 names these `cert` / `key`; Deno 1 `certChain` / `privateKey`.
+      cert: tls.cert,
+      key: tls.key,
       certChain: tls.cert,
       privateKey: tls.key,
     });
@@ -283,7 +307,16 @@ function buildTlsFetchPromise(
     );
   }
 
-  // Node / Bun — try undici Agent with allowH2 + TLS connect options first
+  // Bun
+  if (typeof g.Bun !== "undefined") {
+    const bunTls = { ca: cas, cert: tls.cert, key: tls.key };
+    return Promise.resolve(
+      (url: RequestInfo | URL, init?: RequestInit) =>
+        globalThis.fetch(url, { ...init, tls: bunTls } as any),
+    );
+  }
+
+  // Node — try undici Agent with allowH2 + TLS connect options first
   // (best: HTTP/2 + mTLS), then fall back to a node:https based fetch for
   // environments where undici isn't available as a standalone package.
   return (import(_undici) as Promise<any>)
@@ -421,7 +454,16 @@ function buildTlsFetchPromise(
             });
           };
         })
-        .catch(() => globalThis.fetch)
+        .catch((err: unknown) => {
+          const settings = tlsSettings(tls);
+          if (!settings) return globalThis.fetch;
+          throw tlsError(
+            settings,
+            "they need Node, Bun or Deno; neither the `undici` package"
+              + " (npm install undici) nor `node:https` could be loaded:"
+              + ` ${String(err)}`,
+          );
+        })
     );
 }
 
@@ -473,6 +515,9 @@ function buildFetch(
   const tlsInit = tlsFetchPromise?.then((f) => {
     resolvedTls = f;
   });
+  // A load failure is thrown by each request; this only stops it from being
+  // an unhandled rejection before the first one.
+  tlsInit?.catch(() => {});
 
   return async (input, init) => {
     if (tlsInit) await tlsInit;
@@ -556,6 +601,18 @@ export function createObjectsClient(
   const bucket = opts.bucket ?? "default";
   const authHeader = `Bearer ${token}`;
   const { onRequest, onResponse } = opts;
+
+  const settings = tlsSettings(opts.tls);
+  if (settings && opts.fetch) {
+    throw tlsError(
+      settings,
+      "a custom `fetch` was given too; pass one or the other"
+        + " (configure the certificates on your own `fetch`)",
+    );
+  }
+  if (settings && !/^https:/i.test(base)) {
+    throw tlsError(settings, "the URL is not https://");
+  }
 
   const fetchFn = buildFetch(
     opts.fetch,
